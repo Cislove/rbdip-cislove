@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.output.MigrateResult;
@@ -41,6 +42,7 @@ class OrderApiDuringBackfillTest {
 
     private static final String EXISTING_NAME = "Иванов Иван";
     private static final String LEGACY_NAME = "Сидорова Анна";
+    private static final String CONTRACT_NAME = "Орлова Мария";
     private static final int REQUESTS_PER_WORKER = 10;
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
 
@@ -72,7 +74,7 @@ class OrderApiDuringBackfillTest {
     }
 
     @Test
-    void servesOrderReadsDuringBackfillAndAcceptsNewOrdersAfterwards() throws Exception {
+    void servesOrdersDuringBackfillAndContract() throws Exception {
         long customerId = jdbc.queryForObject("""
                 INSERT INTO customers (full_name, first_name, last_name)
                 VALUES (?, 'Иван', 'Иванов') RETURNING id
@@ -95,6 +97,24 @@ class OrderApiDuringBackfillTest {
                 .containsEntry("full_name", null)
                 .containsEntry("first_name", "Пётр")
                 .containsEntry("last_name", "Петров");
+
+        assertOrdersAfterContract(productId, existingOrder, legacyOrder, newOrder);
+    }
+
+    private void assertOrdersAfterContract(long productId, long existingOrder, long legacyOrder, long newOrder)
+            throws Exception {
+        long concurrentOrder = migrateContractDuringRequests(productId, existingOrder);
+
+        assertThat(jdbc.queryForList("""
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = 'customers'
+                """, String.class)).contains("first_name", "last_name").doesNotContain("full_name");
+        assertOrderName(existingOrder, EXISTING_NAME);
+        assertOrderName(legacyOrder, LEGACY_NAME);
+        assertOrderName(newOrder, "Петров Пётр");
+        assertOrderName(concurrentOrder, CONTRACT_NAME);
+        long afterContract = createOrder(productId, "after-contract", "Волков Олег");
+        assertOrderName(afterContract, "Волков Олег");
     }
 
     private MigrateResult migrateDuringReads(long customerId, long orderId) throws Exception {
@@ -104,12 +124,11 @@ class OrderApiDuringBackfillTest {
             try (Connection blocker = dataSource.getConnection()) {
                 blocker.setAutoCommit(false);
                 try {
-                    // V4 waits at UPDATE while ordinary SELECTs can still read this row.
                     lockCustomer(blocker, customerId);
                     int blockerPid = backendPid(blocker);
-                    migration = workers.submit(() -> Flyway.configure().dataSource(dataSource).target("4")
-                            .load().migrate());
-                    awaitBlockedBackfill(blockerPid, migration);
+                    migration = workers.submit(() -> migrateTo("4"));
+                    awaitOverlap(migration, () -> migrationWaitsOn(blockerPid, "%UPDATE customers%"),
+                            "V4 to wait on the locked customer");
 
                     Future<?> firstReader = workers.submit(() -> readOrders(orderId));
                     Future<?> secondReader = workers.submit(() -> readOrders(orderId));
@@ -124,6 +143,42 @@ class OrderApiDuringBackfillTest {
         } finally {
             workers.shutdownNow();
         }
+    }
+
+    private long migrateContractDuringRequests(long productId, long orderId) throws Exception {
+        ExecutorService workers = Executors.newFixedThreadPool(3);
+        try {
+            Future<MigrateResult> migration;
+            Future<?> reader;
+            Future<Long> writer;
+            try (Connection blocker = dataSource.getConnection()) {
+                blocker.setAutoCommit(false);
+                try {
+                    try (var statement = blocker.createStatement()) {
+                        statement.execute("LOCK TABLE customers IN ACCESS SHARE MODE");
+                    }
+                    int blockerPid = backendPid(blocker);
+                    migration = workers.submit(() -> migrateTo("5"));
+                    awaitOverlap(migration, () -> migrationWaitsOn(blockerPid, "%DROP COLUMN full_name%"),
+                            "V5 to wait on the locked table");
+                    reader = workers.submit(() -> assertOrderName(orderId, EXISTING_NAME));
+                    writer = workers.submit(() -> createOrder(productId, "during-contract", CONTRACT_NAME));
+                    awaitOverlap(migration, this::bothRequestsWaitOnCustomers,
+                            "GET and POST /orders to overlap with V5");
+                } finally {
+                    blocker.rollback();
+                }
+            }
+            assertThat(migration.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS).migrationsExecuted).isEqualTo(1);
+            reader.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+            return writer.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private MigrateResult migrateTo(String version) {
+        return Flyway.configure().dataSource(dataSource).target(version).load().migrate();
     }
 
     private static void lockCustomer(Connection connection, long customerId) throws SQLException {
@@ -141,27 +196,38 @@ class OrderApiDuringBackfillTest {
         }
     }
 
-    private void awaitBlockedBackfill(int blockerPid, Future<MigrateResult> migration)
+    private boolean migrationWaitsOn(int blockerPid, String queryPattern) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity AS activity
+                    WHERE ? = ANY(pg_blocking_pids(activity.pid))
+                      AND activity.query ILIKE ?
+                )
+                """, Boolean.class, blockerPid, queryPattern));
+    }
+
+    private boolean bothRequestsWaitOnCustomers() {
+        return jdbc.queryForObject("""
+                SELECT count(DISTINCT pid) FROM pg_locks
+                WHERE relation = 'customers'::regclass
+                  AND mode = 'AccessShareLock' AND NOT granted
+                """, Integer.class) >= 2;
+    }
+
+    private void awaitOverlap(Future<MigrateResult> migration, BooleanSupplier observed, String description)
             throws InterruptedException, ExecutionException {
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
         while (System.nanoTime() < deadline) {
             if (migration.isDone()) {
                 migration.get();
-                throw new AssertionError("V4 finished without waiting for the locked customer");
+                throw new AssertionError("Migration finished before observing " + description);
             }
-            boolean blocked = Boolean.TRUE.equals(jdbc.queryForObject("""
-                    SELECT EXISTS (
-                        SELECT 1 FROM pg_stat_activity AS activity
-                        WHERE ? = ANY(pg_blocking_pids(activity.pid))
-                          AND activity.query ILIKE '%UPDATE customers%'
-                    )
-                    """, Boolean.class, blockerPid));
-            if (blocked) {
+            if (observed.getAsBoolean()) {
                 return;
             }
             Thread.sleep(25);
         }
-        throw new AssertionError("V4 did not start updating customers while the test held the row lock");
+        throw new AssertionError("Timed out waiting for " + description);
     }
 
     private void readOrders(long orderId) {
