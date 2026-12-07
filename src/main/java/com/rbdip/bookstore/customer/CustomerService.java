@@ -14,15 +14,15 @@ public class CustomerService {
     }
 
     @Transactional
-    public Customer findOrRegistryByPhone(String phone, String name, String address) {
+    public Customer findOrRegistryByPhone(String phone, String fullName, String address) {
         return customerRepository.findByPhone(phone)
-                .orElseGet(() -> customerRepository.save(createCustomer(name, address, phone)));
+                .orElseGet(() -> customerRepository.save(createCustomer(fullName, address, phone)));
     }
 
     private Customer createCustomer(String fullName, String address, String phone) {
         String[] splittedName = fullName.split(" ");
-        String firstName = splittedName[0];
-        String lastName = splittedName[1];
-        return new Customer(null, firstName, lastName, fullName, address, phone);
+        String firstName = splittedName[1];
+        String lastName = splittedName[0];
+        return new Customer(null, firstName, lastName, address, phone);
     }
 }

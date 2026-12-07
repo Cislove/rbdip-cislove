@@ -15,9 +15,6 @@ public class Customer {
     @Column(name = "last_name")
     private String lastName;
 
-    @Column(name = "full_name")
-    private String fullName;
-
     @Column(name = "address")
     private String address;
 
@@ -28,11 +25,10 @@ public class Customer {
         // for JPA
     }
 
-    public Customer(Long id, String firstName, String lastName, String fullName, String address, String phone) {
+    public Customer(Long id, String firstName, String lastName, String address, String phone) {
         this.id = id;
         this.firstName = firstName;
         this.lastName = lastName;
-        this.fullName = fullName;
         this.address = address;
         this.phone = phone;
     }
@@ -62,15 +58,9 @@ public class Customer {
     }
 
     public String getFullName() {
-        if (fullName == null) {
-            fullName = lastName + " " + firstName;
-        }
-        return fullName;
+        return lastName + " " + firstName;
     }
 
-    public void setFullName(String fullName) {
-        this.fullName = fullName;
-    }
 
     public String getAddress() {
         return address;
