@@ -9,6 +9,12 @@ public class Customer {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @Column(name = "first_name")
+    private String firstName;
+
+    @Column(name = "last_name")
+    private String lastName;
+
     @Column(name = "full_name")
     private String fullName;
 
@@ -22,8 +28,10 @@ public class Customer {
         // for JPA
     }
 
-    public Customer(Long id, String fullName, String address, String phone) {
+    public Customer(Long id, String firstName, String lastName, String fullName, String address, String phone) {
         this.id = id;
+        this.firstName = firstName;
+        this.lastName = lastName;
         this.fullName = fullName;
         this.address = address;
         this.phone = phone;
@@ -37,7 +45,26 @@ public class Customer {
         this.id = id;
     }
 
+    public String getFirstName() {
+        return firstName;
+    }
+
+    public void setFirstName(String firstName) {
+        this.firstName = firstName;
+    }
+
+    public String getLastName() {
+        return lastName;
+    }
+
+    public void setLastName(String lastName) {
+        this.lastName = lastName;
+    }
+
     public String getFullName() {
+        if (fullName == null) {
+            fullName = lastName + " " + firstName;
+        }
         return fullName;
     }
 

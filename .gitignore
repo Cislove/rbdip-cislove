@@ -4,3 +4,4 @@ target/
 *.iml
 .vscode/
 .DS_Store
+scripts/test_lab3_expand.py
